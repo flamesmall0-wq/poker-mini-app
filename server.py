@@ -8,7 +8,7 @@ BOT_NAME=os.environ.get('TELEGRAM_BOT_USERNAME','').strip().lstrip('@')
 SIGNING=hmac.digest(BOT_TOKEN.encode(),('poker-v06:'+os.environ.get('POKER_AUTH_EPOCH','1')).encode(),'sha256')
 NICK=re.compile(r'^[A-Za-z0-9_]{3,24}$'); USERNAME=re.compile(r'^[a-z0-9_]{5,32}$'); CARD=re.compile(r'^[2-9TJQKA][cdhs]$'); ID=re.compile(r'^[A-Za-z0-9_-]{12,128}$'); TURN=re.compile(r'^[A-Za-z0-9_-]{1,128}$')
 ACTIONS=('CHECK','FOLD','CALL','RAISE','BET','MODIFY'); PAGE=Path(__file__).with_name('index.html')
-CV=threading.Condition(); PENDING={}; STATES={}; COMMANDS={}; REV=0
+CV=threading.Condition(); PENDING={}; STATES={}; COMMANDS={}; REV=secrets.randbelow(2**31)*1000000
 
 def username(v): return v.strip().lstrip('@').lower() if isinstance(v,str) else ''
 def eq(a,b): return hmac.compare_digest(str(a).encode(),str(b).encode())
@@ -72,14 +72,19 @@ def normalize(d):
 
 def current(key):
     s=STATES.get(key)
-    if s and time.monotonic()-s['at']<12:return s
+    if s and time.monotonic()-s['at']<30:return s
     return None
+
+def public_state(s):
+    if time.monotonic()-s['at']>3:
+        return {'nickname':s['data']['nickname'],'status':'paused','rev':s['rev'],'reason':'reconnecting'}
+    return dict(s['data'],rev=s['rev'])
 
 def update(key,device,data):
     global REV
     old=STATES.get(key)
     if old and old['device']!=device and time.monotonic()-old['at']<12:return False
-    if old and old['data']==data:old['at']=time.monotonic();return True
+    if old and old['data']==data and time.monotonic()-old['at']<=3:old['at']=time.monotonic();return True
     REV+=1;STATES[key]={'device':device,'data':data,'at':time.monotonic(),'rev':REV,'used':old.get('used') if old and old['data'].get('turn')==data.get('turn') else None}
     CV.notify_all();return True
 
@@ -100,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
         s=verify(self.auth(),'view06');return tuple(s) if isinstance(s,list) and len(s)==3 else None
     def do_GET(self):
         u=urlsplit(self.path);path=u.path
-        if path=='/health':return self.reply(200,{'ok':True,'version':6})
+        if path=='/health':return self.reply(200,{'ok':True,'version':7})
         if path in ('/','/index.html'):return self.send(200,PAGE.read_bytes(),'text/html; charset=utf-8')
         if path=='/api/state':
             key=self.view()
@@ -112,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
                 while True:
                     s=current(key)
                     if not s:out={'nickname':key[2],'status':'offline','rev':-1};break
-                    if s['rev']!=since or time.monotonic()>=end:out=dict(s['data'],rev=s['rev']);break
+                    if s['rev']!=since or time.monotonic()-s['at']>3 or time.monotonic()>=end:out=public_state(s);break
                     CV.wait(min(1,max(0,end-time.monotonic())))
             return self.reply(200,out)
         return self.reply(404,{'error':'not_found'})
@@ -121,7 +126,7 @@ class Handler(BaseHTTPRequestHandler):
             path=urlsplit(self.path).path;d=self.data()
             if path=='/api/publish':
                 s=verify(self.auth(),'relay06')
-                if not isinstance(s,list) or len(s)!=4:return self.reply(403,{'error':'forbidden'})
+                if not isinstance(s,list) or len(s)!=4:return self.reply(403,{'error':'invalid_credential'})
                 uid,account,nick,device=s;key=(uid,account,nick)
                 with CV:
                     prune();old=STATES.get(key)
@@ -160,7 +165,7 @@ class Handler(BaseHTTPRequestHandler):
                         if req['username']!=account or req['nickname']!=nick.lower() or req.get('uid') not in (None,uid):return self.reply(403,{'error':'username_mismatch'})
                         req['uid']=uid;return self.reply(200,{'ok':True})
                     s=current(key)
-                    if s:return self.reply(200,{'token':token('view06',list(key),8*3600),'state':dict(s['data'],rev=s['rev'])})
+                    if s:return self.reply(200,{'token':token('view06',list(key),8*3600),'state':public_state(s)})
                     pending=[{'id':k,'machine':v['machine']} for k,v in PENDING.items() if v['username']==account and v['nickname']==nick.lower() and not v.get('uid')]
                     if len(pending)==1:return self.reply(200,{'link':pending[0]})
                     if len(pending)>1:return self.reply(409,{'error':'multiple_pc'})
