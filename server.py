@@ -105,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
         s=verify(self.auth(),'view06');return tuple(s) if isinstance(s,list) and len(s)==3 else None
     def do_GET(self):
         u=urlsplit(self.path);path=u.path
-        if path=='/health':return self.reply(200,{'ok':True,'version':7})
+        if path=='/health':return self.reply(200,{'ok':True,'version':8})
         if path in ('/','/index.html'):return self.send(200,PAGE.read_bytes(),'text/html; charset=utf-8')
         if path=='/api/state':
             key=self.view()
@@ -116,7 +116,7 @@ class Handler(BaseHTTPRequestHandler):
                 end=time.monotonic()+5
                 while True:
                     s=current(key)
-                    if not s:out={'nickname':key[2],'status':'offline','rev':-1};break
+                    if not s:out={'nickname':key[2],'status':'offline','rev':-1,'reason':'waiting_for_signal'};break
                     if s['rev']!=since or time.monotonic()-s['at']>3 or time.monotonic()>=end:out=public_state(s);break
                     CV.wait(min(1,max(0,end-time.monotonic())))
             return self.reply(200,out)
@@ -180,6 +180,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not req.get('uid'):return self.reply(200,{'pending':True})
                     if 'credential' not in req:req['credential']=token('relay06',[req['uid'],req['username'],req['nickname'],req['device']],365*86400)
                     return self.reply(200,{'credential':req['credential']})
+            if path=='/api/refresh':
+                key=self.view()
+                if not key:return self.reply(401,{'error':'auth'})
+                return self.reply(200,{'token':token('view06',list(key),8*3600)})
             if path=='/api/action':
                 key=self.view()
                 if not key:return self.reply(401,{'error':'auth'})
