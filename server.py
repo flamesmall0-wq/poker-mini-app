@@ -1,6 +1,6 @@
 """Single-owner, read-only poker table relay. No game actions."""
 import os, json, time, hmac, hashlib, base64, re, threading, secrets
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from collections import deque
@@ -12,6 +12,9 @@ EPOCH=os.environ.get('POKER_AUTH_EPOCH','1')
 SIGNING=hmac.digest(BOT_TOKEN.encode(),('poker-v03:'+OWNER+':'+EPOCH).encode(),'sha256')
 PENDING={}
 NICK=re.compile(r'^[A-Za-z0-9_]{3,24}$')
+USERNAME=re.compile(r'^[a-z0-9_]{5,32}$')
+def username(v):
+    return v.strip().lstrip('@').lower() if isinstance(v,str) else ''
 CARD=re.compile(r'^[2-9TJQKA][cdhs]$')
 LOCK=threading.Lock(); latest=None; received=0; attempts=deque()
 PAGE=Path(__file__).with_name('index.html')
@@ -58,7 +61,9 @@ def normalize(d):
     if status not in ('idle','table','unavailable'): raise ValueError('status')
     stamp=d.get('timestamp');now=time.time()
     if type(stamp) not in (int,float) or not now-8<=stamp<=now+8: raise ValueError('stale snapshot')
-    out={'nickname':d['nickname'],'status':status}
+    account=username(d.get('telegramUsername'))
+    if not USERNAME.fullmatch(account): raise ValueError('telegram username')
+    out={'nickname':d['nickname'],'status':status,'telegramUsername':account}
     if status!='table': return out
     def cards(key,maxlen):
         v=d.get(key,[])
@@ -90,14 +95,16 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n))
     def auth(self): return self.headers.get('Authorization','').removeprefix('Bearer ')
     def do_GET(self):
-        if self.path=='/health': return self.reply(200,{'ok':True})
-        if self.path in ('/','/index.html'):
+        path = urlsplit(self.path).path
+        if path=='/health': return self.reply(200,{'ok':True})
+        if path in ('/','/index.html'):
             body=PAGE.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
-        if self.path=='/api/state':
-            nick=verify(self.auth(),'view')
-            if not nick: return self.reply(401,{'error':'auth'})
+        if path=='/api/state':
+            subject=verify(self.auth(),'view')
+            if not isinstance(subject,list) or len(subject)!=2: return self.reply(401,{'error':'auth'})
+            nick,account=subject
             with LOCK: data=current()
-            if not data or data['nickname'].lower()!=nick: return self.reply(200,{'nickname':nick,'status':'offline'})
+            if not data or data['nickname'].lower()!=nick or data.get('telegramUsername')!=account: return self.reply(200,{'nickname':nick,'status':'offline'})
             return self.reply(200,data)
         return self.reply(404,{'error':'not_found'})
     def do_POST(self):
@@ -113,13 +120,14 @@ class Handler(BaseHTTPRequestHandler):
                     with LOCK: latest=data;received=time.monotonic()
                 return self.reply(200,{'ok':True})
             if self.path=='/api/link/start':
-                d=self.data(); digest=d.get('digest','')
+                d=self.data(); digest=d.get('digest',''); account=username(d.get('username'))
+                if not USERNAME.fullmatch(account): return self.reply(400,{'error':'username_missing'})
                 if not isinstance(digest,str) or not re.fullmatch(r'[a-f0-9]{64}',digest): return self.reply(400,{'error':'invalid'})
                 with LOCK:
                     prune_pending()
                     if len(PENDING)>=60: return self.reply(429,{'error':'rate'})
                     ident=secrets.token_urlsafe(24)
-                    PENDING[ident]={'digest':digest,'expires':time.monotonic()+300,'approved':False}
+                    PENDING[ident]={'digest':digest,'expires':time.monotonic()+300,'approved':False,'username':account}
                 return self.reply(200,{'id':ident,'url':'https://t.me/'+BOT_NAME+'?startapp=link_'+ident})
             if self.path=='/api/link/approve':
                 d=self.data(); auth=telegram(d.get('initData'))
@@ -129,6 +137,7 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     prune_pending(); req=PENDING.get(start[5:])
                     if not req: return self.reply(410,{'error':'link'})
+                    if req['username']!=username(json.loads(auth['user']).get('username')): return self.reply(403,{'error':'username_mismatch'})
                     req['approved']=True
                 return self.reply(200,{'ok':True})
             if self.path=='/api/link/finish':
@@ -146,10 +155,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.path=='/api/login':
                 d=self.data(); nick=d.get('nickname','').strip()
                 if not NICK.fullmatch(nick): return self.reply(400,{'error':'nickname'})
-                if not telegram(d.get('initData')): return self.reply(403,{'error':'telegram'})
+                auth=telegram(d.get('initData'))
+                if not auth: return self.reply(403,{'error':'telegram'})
+                account=username(json.loads(auth['user']).get('username'))
+                if not USERNAME.fullmatch(account): return self.reply(403,{'error':'username_missing'})
                 with LOCK: data=current()
                 if not data or data['nickname'].lower()!=nick.lower(): return self.reply(409,{'error':'offline'})
-                return self.reply(200,{'token':token('view',nick.lower(),8*3600),'state':data})
+                if data.get('telegramUsername')!=account: return self.reply(403,{'error':'username_mismatch'})
+                return self.reply(200,{'token':token('view',[nick.lower(),account],8*3600),'state':data})
             return self.reply(404,{'error':'not_found'})
         except (ValueError,TypeError,AttributeError,KeyError): return self.reply(400,{'error':'invalid'})
 
