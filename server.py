@@ -1,11 +1,16 @@
 """Single-owner, read-only poker table relay. No game actions."""
-import os, json, time, hmac, hashlib, base64, re, threading
+import os, json, time, hmac, hashlib, base64, re, threading, secrets
+from urllib.parse import parse_qsl
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from collections import deque
 
-BRIDGE=os.environ.get('POKER_BRIDGE_KEY','')
-PAIR=os.environ.get('POKER_PAIR_CODE','')
+BOT_TOKEN=os.environ.get('TELEGRAM_BOT_TOKEN','')
+OWNER=os.environ.get('TELEGRAM_OWNER_ID','').strip()
+BOT_NAME=os.environ.get('TELEGRAM_BOT_USERNAME','').strip().lstrip('@')
+EPOCH=os.environ.get('POKER_AUTH_EPOCH','1')
+SIGNING=hmac.digest(BOT_TOKEN.encode(),('poker-v03:'+OWNER+':'+EPOCH).encode(),'sha256')
+PENDING={}
 NICK=re.compile(r'^[A-Za-z0-9_]{3,24}$')
 CARD=re.compile(r'^[2-9TJQKA][cdhs]$')
 LOCK=threading.Lock(); latest=None; received=0; attempts=deque()
@@ -14,16 +19,37 @@ PAGE=Path(__file__).with_name('index.html')
 def eq(a,b): return hmac.compare_digest(str(a).encode(),str(b).encode())
 def b64(b): return base64.urlsafe_b64encode(b).decode().rstrip('=')
 def unb64(s): return base64.urlsafe_b64decode(s+'='*(-len(s)%4))
-def token(nick):
-    body=b64(json.dumps([nick.lower(),int(time.time())+30*86400]).encode())
-    return body+'.'+b64(hmac.digest(BRIDGE.encode(),('viewer:'+PAIR+':'+body).encode(),'sha256'))
-def verify(t):
+def token(kind, subject, lifetime):
+    body=b64(json.dumps([kind,subject,int(time.time())+lifetime],separators=(',',':')).encode())
+    return body+'.'+b64(hmac.digest(SIGNING,body.encode(),'sha256'))
+def verify(t,kind):
     try:
-        body, sig=t.split('.')
-        if not eq(sig,b64(hmac.digest(BRIDGE.encode(),('viewer:'+PAIR+':'+body).encode(),'sha256'))): return None
-        nick,expiry=json.loads(unb64(body))
-        return nick if NICK.fullmatch(nick) and expiry>time.time() else None
+        body,sig=t.split('.')
+        if not eq(sig,b64(hmac.digest(SIGNING,body.encode(),'sha256'))): return None
+        k,subject,expiry=json.loads(unb64(body))
+        return subject if k==kind and expiry>time.time() else None
     except Exception: return None
+
+def telegram(raw):
+    try:
+        if not BOT_TOKEN or not OWNER or not isinstance(raw,str) or len(raw)>16000: return None
+        pairs=parse_qsl(raw,strict_parsing=True,max_num_fields=40)
+        d=dict(pairs)
+        if len(d)!=len(pairs): return None
+        got=d.pop('hash'); data='\n'.join(k+'='+v for k,v in sorted(d.items()))
+        secret=hmac.digest(b'WebAppData',BOT_TOKEN.encode(),'sha256')
+        if not eq(got,hmac.digest(secret,data.encode(),'sha256').hex()): return None
+        age=time.time()-int(d['auth_date'])
+        if not -30<=age<=3600: return None
+        user=json.loads(d['user'])
+        if str(user['id'])!=OWNER: return None
+        return d
+    except (ValueError,TypeError,KeyError,AttributeError): return None
+
+def prune_pending():
+    now=time.monotonic()
+    for k in list(PENDING):
+        if PENDING[k]['expires']<=now: del PENDING[k]
 
 def money(v): return v if type(v) in (int,float) and 0<=v<=1e12 else None
 def normalize(d):
@@ -68,7 +94,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ('/','/index.html'):
             body=PAGE.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         if self.path=='/api/state':
-            nick=verify(self.auth())
+            nick=verify(self.auth(),'view')
             if not nick: return self.reply(401,{'error':'auth'})
             with LOCK: data=current()
             if not data or data['nickname'].lower()!=nick: return self.reply(200,{'nickname':nick,'status':'offline'})
@@ -78,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
         global latest,received
         try:
             if self.path=='/api/publish':
-                if not eq(self.auth(),BRIDGE): return self.reply(403,{'error':'forbidden'})
+                if verify(self.auth(),'relay')!=OWNER: return self.reply(403,{'error':'forbidden'})
                 d=self.data()
                 if isinstance(d,dict) and d.get('offline') is True:
                     with LOCK: latest=None;received=0
@@ -86,20 +112,47 @@ class Handler(BaseHTTPRequestHandler):
                     data=normalize(d)
                     with LOCK: latest=data;received=time.monotonic()
                 return self.reply(200,{'ok':True})
-            if self.path=='/api/login':
-                d=self.data();nick=d.get('nickname','').strip();code=d.get('code','')
-                if not NICK.fullmatch(nick): return self.reply(400,{'error':'nickname'})
+            if self.path=='/api/link/start':
+                d=self.data(); digest=d.get('digest','')
+                if not isinstance(digest,str) or not re.fullmatch(r'[a-f0-9]{64}',digest): return self.reply(400,{'error':'invalid'})
                 with LOCK:
-                    now=time.monotonic()
-                    while attempts and now-attempts[0]>60: attempts.popleft()
-                    if len(attempts)>=15: return self.reply(429,{'error':'rate'})
-                    attempts.append(now); data=current()
-                if not eq(code,PAIR): return self.reply(403,{'error':'code'})
+                    prune_pending()
+                    if len(PENDING)>=60: return self.reply(429,{'error':'rate'})
+                    ident=secrets.token_urlsafe(24)
+                    PENDING[ident]={'digest':digest,'expires':time.monotonic()+300,'approved':False}
+                return self.reply(200,{'id':ident,'url':'https://t.me/'+BOT_NAME+'?startapp=link_'+ident})
+            if self.path=='/api/link/approve':
+                d=self.data(); auth=telegram(d.get('initData'))
+                if not auth: return self.reply(403,{'error':'telegram'})
+                start=auth.get('start_param','')
+                if not start.startswith('link_'): return self.reply(400,{'error':'link'})
+                with LOCK:
+                    prune_pending(); req=PENDING.get(start[5:])
+                    if not req: return self.reply(410,{'error':'link'})
+                    req['approved']=True
+                return self.reply(200,{'ok':True})
+            if self.path=='/api/link/finish':
+                d=self.data(); ident=d.get('id',''); proof=d.get('proof','')
+                if not isinstance(ident,str) or not isinstance(proof,str) or len(proof)>128: return self.reply(400,{'error':'invalid'})
+                with LOCK:
+                    prune_pending(); req=PENDING.get(ident)
+                    if not req: return self.reply(410,{'error':'link'})
+                    if not eq(req['digest'],hashlib.sha256(proof.encode()).hexdigest()): return self.reply(403,{'error':'forbidden'})
+                    if not req['approved']: return self.reply(200,{'pending':True})
+                    # Same proof can retrieve the same credential until expiry if the response was lost.
+                    if 'credential' not in req: req['credential']=token('relay',OWNER,365*86400)
+                    credential=req['credential']
+                return self.reply(200,{'credential':credential})
+            if self.path=='/api/login':
+                d=self.data(); nick=d.get('nickname','').strip()
+                if not NICK.fullmatch(nick): return self.reply(400,{'error':'nickname'})
+                if not telegram(d.get('initData')): return self.reply(403,{'error':'telegram'})
+                with LOCK: data=current()
                 if not data or data['nickname'].lower()!=nick.lower(): return self.reply(409,{'error':'offline'})
-                return self.reply(200,{'token':token(nick),'state':data})
+                return self.reply(200,{'token':token('view',nick.lower(),8*3600),'state':data})
             return self.reply(404,{'error':'not_found'})
         except (ValueError,TypeError,AttributeError,KeyError): return self.reply(400,{'error':'invalid'})
 
 if __name__=='__main__':
-    if len(BRIDGE)<32 or len(PAIR)<20 or eq(BRIDGE,PAIR): raise SystemExit('Set different POKER_BRIDGE_KEY (32+ chars) and POKER_PAIR_CODE (20+ chars).')
+    if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]{20,}',BOT_TOKEN) or not OWNER.isdigit() or not re.fullmatch(r'[A-Za-z0-9_]{5,32}',BOT_NAME): raise SystemExit('Set TELEGRAM_BOT_TOKEN, TELEGRAM_OWNER_ID, TELEGRAM_BOT_USERNAME in Environment.')
     ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','10000'))),Handler).serve_forever()
