@@ -58,7 +58,7 @@ def money(v): return v if type(v) in (int,float) and 0<=v<=1e12 else None
 def normalize(d):
     if not isinstance(d,dict) or not isinstance(d.get('nickname'),str) or not NICK.fullmatch(d['nickname']): raise ValueError('nickname')
     status=d.get('status')
-    if status not in ('idle','table','unavailable'): raise ValueError('status')
+    if status not in ('idle','table','unavailable','paused'): raise ValueError('status')
     stamp=d.get('timestamp');now=time.time()
     if type(stamp) not in (int,float) or not now-8<=stamp<=now+8: raise ValueError('stale snapshot')
     account=username(d.get('telegramUsername'))
@@ -83,7 +83,7 @@ def normalize(d):
     return out
 
 def current():
-    return latest if latest and time.monotonic()-received<8 else None
+    return latest if latest and time.monotonic()-received<15 else None
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass # Never log secrets or table cards.
@@ -111,33 +111,41 @@ class Handler(BaseHTTPRequestHandler):
         global latest,received
         try:
             if self.path=='/api/publish':
-                if verify(self.auth(),'relay')!=OWNER: return self.reply(403,{'error':'forbidden'})
+                subject=verify(self.auth(),'relay05')
+                if not isinstance(subject,list) or len(subject)!=2 or subject[0]!=OWNER: return self.reply(403,{'error':'forbidden'})
                 d=self.data()
                 if isinstance(d,dict) and d.get('offline') is True:
-                    with LOCK: latest=None;received=0
+                    with LOCK:
+                        if latest and latest.get('telegramUsername')==subject[1]: latest=None;received=0
                 else:
                     data=normalize(d)
+                    if data['telegramUsername']!=subject[1]: return self.reply(403,{'error':'username_mismatch'})
                     with LOCK: latest=data;received=time.monotonic()
                 return self.reply(200,{'ok':True})
             if self.path=='/api/link/start':
                 d=self.data(); digest=d.get('digest',''); account=username(d.get('username'))
+                nick=d.get('nickname',''); machine=d.get('machine','')
                 if not USERNAME.fullmatch(account): return self.reply(400,{'error':'username_missing'})
+                if not isinstance(nick,str) or not NICK.fullmatch(nick) or not isinstance(machine,str): return self.reply(400,{'error':'nickname'})
+                machine=re.sub(r'[^A-Za-z0-9_.-]','',machine)[:64] or 'PC'
                 if not isinstance(digest,str) or not re.fullmatch(r'[a-f0-9]{64}',digest): return self.reply(400,{'error':'invalid'})
                 with LOCK:
                     prune_pending()
+                    for k,v in list(PENDING.items()):
+                        if not v['approved'] and (v['username'],v['nickname'],v['machine'])==(account,nick.lower(),machine): del PENDING[k]
                     if len(PENDING)>=60: return self.reply(429,{'error':'rate'})
                     ident=secrets.token_urlsafe(24)
-                    PENDING[ident]={'digest':digest,'expires':time.monotonic()+300,'approved':False,'username':account}
-                return self.reply(200,{'id':ident,'url':'https://t.me/'+BOT_NAME+'?startapp=link_'+ident})
+                    PENDING[ident]={'digest':digest,'expires':time.monotonic()+300,'approved':False,'username':account,'nickname':nick.lower(),'machine':machine}
+                return self.reply(200,{'id':ident})
             if self.path=='/api/link/approve':
                 d=self.data(); auth=telegram(d.get('initData'))
                 if not auth: return self.reply(403,{'error':'telegram'})
-                start=auth.get('start_param','')
-                if not start.startswith('link_'): return self.reply(400,{'error':'link'})
+                ident=d.get('id',''); nick=d.get('nickname','')
+                if not isinstance(ident,str) or not isinstance(nick,str) or not NICK.fullmatch(nick): return self.reply(400,{'error':'link'})
                 with LOCK:
-                    prune_pending(); req=PENDING.get(start[5:])
+                    prune_pending(); req=PENDING.get(ident)
                     if not req: return self.reply(410,{'error':'link'})
-                    if req['username']!=username(json.loads(auth['user']).get('username')): return self.reply(403,{'error':'username_mismatch'})
+                    if req['username']!=username(json.loads(auth['user']).get('username')) or req['nickname']!=nick.lower(): return self.reply(403,{'error':'username_mismatch'})
                     req['approved']=True
                 return self.reply(200,{'ok':True})
             if self.path=='/api/link/finish':
@@ -149,7 +157,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not eq(req['digest'],hashlib.sha256(proof.encode()).hexdigest()): return self.reply(403,{'error':'forbidden'})
                     if not req['approved']: return self.reply(200,{'pending':True})
                     # Same proof can retrieve the same credential until expiry if the response was lost.
-                    if 'credential' not in req: req['credential']=token('relay',OWNER,365*86400)
+                    if 'credential' not in req: req['credential']=token('relay05',[OWNER,req['username']],365*86400)
                     credential=req['credential']
                 return self.reply(200,{'credential':credential})
             if self.path=='/api/login':
@@ -159,8 +167,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not auth: return self.reply(403,{'error':'telegram'})
                 account=username(json.loads(auth['user']).get('username'))
                 if not USERNAME.fullmatch(account): return self.reply(403,{'error':'username_missing'})
-                with LOCK: data=current()
-                if not data or data['nickname'].lower()!=nick.lower(): return self.reply(409,{'error':'offline'})
+                with LOCK:
+                    data=current();prune_pending()
+                    pending=[{'id':k,'machine':v['machine']} for k,v in PENDING.items() if v['username']==account and v['nickname']==nick.lower() and not v['approved']]
+                    wrong_account=any(v['nickname']==nick.lower() and v['username']!=account and not v['approved'] for v in PENDING.values())
+                if not data or data['nickname'].lower()!=nick.lower():
+                    if len(pending)==1: return self.reply(200,{'link':pending[0]})
+                    if len(pending)>1: return self.reply(409,{'error':'multiple_pc'})
+                    if wrong_account: return self.reply(403,{'error':'username_mismatch'})
+                    return self.reply(409,{'error':'offline'})
                 if data.get('telegramUsername')!=account: return self.reply(403,{'error':'username_mismatch'})
                 return self.reply(200,{'token':token('view',[nick.lower(),account],8*3600),'state':data})
             return self.reply(404,{'error':'not_found'})
